@@ -18,6 +18,8 @@ public:
 	D3D12DescriptorHeap(const D3D12DescriptorHeap &) = delete;
 	D3D12DescriptorHeap &operator=(const D3D12DescriptorHeap &) = delete;
 
+	bool check_and_upgrade_interface(REFIID riid);
+
 	#pragma region IUnknown
 	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObj) override;
 	ULONG   STDMETHODCALLTYPE AddRef() override;
@@ -38,17 +40,12 @@ public:
 	D3D12_GPU_DESCRIPTOR_HANDLE STDMETHODCALLTYPE GetGPUDescriptorHandleForHeapStart() override;
 	#pragma endregion
 
-	bool check_and_upgrade_interface(REFIID riid);
-
 	ID3D12DescriptorHeap *_orig;
 	LONG _ref = 1;
 
-	D3D12_CPU_DESCRIPTOR_HANDLE _orig_base_cpu_handle = { 0 };
-	D3D12_GPU_DESCRIPTOR_HANDLE _orig_base_gpu_handle = { 0 };
-	D3D12_CPU_DESCRIPTOR_HANDLE _internal_base_cpu_handle = { 0 };
-
 private:
 	D3D12Device *const _device;
+	D3D12_CPU_DESCRIPTOR_HANDLE _internal_base_cpu_handle = { 0 };
 };
 
 #endif

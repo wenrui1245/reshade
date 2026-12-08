@@ -6,11 +6,9 @@
 #include "d3d12_impl_device.hpp"
 #include "d3d12_impl_command_queue.hpp"
 #include "d3d12_impl_type_convert.hpp"
-#include "d3d12_descriptor_heap.hpp"
 #include "d3d12_resource_call_vtable.inl"
 #include "dll_log.hpp"
 #include "dll_resources.hpp"
-#include <cwchar> // std::wcslen
 #include <cstring> // std::memcmp, std::memcpy, std::strlen
 #include <algorithm> // std::copy_n, std::find, std::find_if, std::max, std::min
 #include <utf8/unchecked.h>
@@ -79,10 +77,6 @@ reshade::d3d12::device_impl::device_impl(ID3D12Device *device) :
 #if RESHADE_ADDON >= 2
 	// Make some space in the descriptor heap array, so that it is unlikely to need reallocation
 	_descriptor_heaps.reserve(4096);
-
-	new D3D12DescriptorHeap(static_cast<D3D12Device *>(this), _gpu_view_heap.get());
-	new D3D12DescriptorHeap(static_cast<D3D12Device *>(this), _gpu_sampler_heap.get());
-	assert(_descriptor_heaps.size() == 2);
 #endif
 
 	// Create mipmap generation states used in 'command_list::generate_mipmaps' implementation
@@ -111,8 +105,6 @@ reshade::d3d12::device_impl::~device_impl()
 	assert(_queues.empty()); // All queues should have been unregistered and destroyed by the application at this point
 
 #if RESHADE_ADDON >= 2
-	delete _descriptor_heaps[0];
-	delete _descriptor_heaps[1];
 	assert(_descriptor_heaps.empty());
 #endif
 }
@@ -553,7 +545,8 @@ void reshade::d3d12::device_impl::destroy_resource_view(api::resource_view view)
 
 	D3D12_CPU_DESCRIPTOR_HANDLE descriptor_handle = { static_cast<SIZE_T>(view.handle) };
 
-	const std::unique_lock<std::shared_mutex> lock(_resource_mutex);
+	const std::unique_lock<std::shared_mutex> lock(_resource_view_mutex);
+
 	_views.erase(descriptor_handle.ptr);
 
 	for (UINT i = 0; i < D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES; ++i)
@@ -566,7 +559,7 @@ reshade::api::resource reshade::d3d12::device_impl::get_resource_from_view(api::
 
 	D3D12_CPU_DESCRIPTOR_HANDLE descriptor_handle = { static_cast<SIZE_T>(view.handle) };
 
-	const std::shared_lock<std::shared_mutex> lock(_resource_mutex);
+	const std::shared_lock<std::shared_mutex> lock(_resource_view_mutex);
 
 	if (const auto it = _views.find(descriptor_handle.ptr); it != _views.end())
 		return to_handle(it->second.first);
@@ -579,7 +572,7 @@ reshade::api::resource_view_desc reshade::d3d12::device_impl::get_resource_view_
 
 	D3D12_CPU_DESCRIPTOR_HANDLE descriptor_handle = { static_cast<SIZE_T>(view.handle) };
 
-	const std::shared_lock<std::shared_mutex> lock(_resource_mutex);
+	const std::shared_lock<std::shared_mutex> lock(_resource_view_mutex);
 
 	if (const auto it = _views.find(descriptor_handle.ptr); it != _views.end())
 		return it->second.second;
@@ -594,11 +587,11 @@ uint64_t reshade::d3d12::device_impl::get_resource_gpu_address(api::resource res
 
 	return reinterpret_cast<ID3D12Resource *>(resource.handle)->GetGPUVirtualAddress();
 }
-uint64_t reshade::d3d12::device_impl::get_resource_view_gpu_address(api::resource_view view) const
+uint64_t reshade::d3d12::device_impl::get_resource_gpu_address(api::resource_view view) const
 {
 	D3D12_CPU_DESCRIPTOR_HANDLE descriptor_handle = { static_cast<SIZE_T>(view.handle) };
 
-	const std::shared_lock<std::shared_mutex> lock(_resource_mutex);
+	const std::shared_lock<std::shared_mutex> lock(_resource_view_mutex);
 
 	if (const auto it = _views.find(descriptor_handle.ptr); it != _views.end())
 	{
@@ -674,7 +667,7 @@ bool reshade::d3d12::device_impl::map_texture_region(api::resource resource, uin
 			return false;
 
 		out_data->row_pitch = extra_data.footprint.RowPitch;
-		out_data->slice_pitch = extra_data.footprint.RowPitch * extra_data.footprint.Height;
+		out_data->slice_pitch = api::format_slice_pitch(convert_format(extra_data.footprint.Format), extra_data.footprint.RowPitch, extra_data.footprint.Height);
 	}
 	else
 	{
@@ -707,7 +700,7 @@ void reshade::d3d12::device_impl::update_buffer_region(const void *data, api::re
 		return; // No point in creating upload buffer when it cannot be uploaded
 
 	if (UINT64_MAX == size)
-		size = reinterpret_cast<ID3D12Resource *>(dst.handle)->GetDesc().Width;
+		size = reinterpret_cast<ID3D12Resource *>(dst.handle)->GetDesc().Width - dst_offset;
 
 	// Allocate host memory for upload
 	api::resource intermediate;
@@ -843,6 +836,7 @@ bool reshade::d3d12::device_impl::create_pipeline(api::pipeline_layout layout, u
 	uint32_t max_recursion_depth = 1;
 	api::pipeline_flags flags = api::pipeline_flags::none;
 	bool ray_tracing = false;
+	bool dynamic_depth_bias = false;
 
 	for (uint32_t i = 0; i < subobject_count; ++i)
 	{
@@ -921,6 +915,7 @@ bool reshade::d3d12::device_impl::create_pipeline(api::pipeline_layout layout, u
 			break;
 		case api::pipeline_subobject_type::dynamic_pipeline_states:
 			for (uint32_t k = 0; k < subobjects[i].count; ++k)
+			{
 				if (const auto state = static_cast<const api::dynamic_state *>(subobjects[i].data)[k];
 					state != api::dynamic_state::primitive_topology &&
 					state != api::dynamic_state::input_element_stride &&
@@ -932,6 +927,9 @@ bool reshade::d3d12::device_impl::create_pipeline(api::pipeline_layout layout, u
 					state != api::dynamic_state::depth_bias_slope_scaled &&
 					state != api::dynamic_state::ray_tracing_pipeline_stack_size)
 					goto exit_failure;
+				else if (state == api::dynamic_state::depth_bias || state == api::dynamic_state::depth_bias_clamp || state == api::dynamic_state::depth_bias_slope_scaled)
+					dynamic_depth_bias = true;
+			}
 			break;
 		case api::pipeline_subobject_type::max_vertex_count:
 			assert(subobjects[i].count == 1);
@@ -1042,7 +1040,7 @@ bool reshade::d3d12::device_impl::create_pipeline(api::pipeline_layout layout, u
 				if (std::find(deduplicated_shader_bytecode.begin(), deduplicated_shader_bytecode.end(), std::make_pair(shader_desc.code, shader_desc.code_size)) == deduplicated_shader_bytecode.end())
 					deduplicated_shader_bytecode.push_back(std::make_pair(shader_desc.code, shader_desc.code_size));
 
-			std::vector<D3D12_DXIL_LIBRARY_DESC> library_descs(deduplicated_shader_bytecode.size());
+			std::vector<D3D12_DXIL_LIBRARY_DESC> library_descs(deduplicated_shader_bytecode.size() + shader_groups.size());
 			UINT i = 0;
 			for (const std::pair<const void *, size_t> &shader_bytecode : deduplicated_shader_bytecode)
 			{
@@ -1069,34 +1067,53 @@ bool reshade::d3d12::device_impl::create_pipeline(api::pipeline_layout layout, u
 
 			std::vector<D3D12_HIT_GROUP_DESC> hit_group_descs(shader_groups.size());
 			std::vector<std::wstring> group_exports(shader_groups.size());
+			std::vector<std::wstring> general_imports(shader_groups.size());
 			std::vector<std::wstring> any_hit_imports(shader_groups.size());
 			std::vector<std::wstring> closest_hit_imports(shader_groups.size());
 			std::vector<std::wstring> intersection_imports(shader_groups.size());
+			std::vector<D3D12_EXPORT_DESC> general_export_descs(shader_groups.size());
+
+			// Export every shader group under a name derived from its index, so that 'get_pipeline_shader_group_handles' can reconstruct it without having to store any names
+			const auto add_general_group = [&](UINT group_index, const api::shader_desc &shader_desc) {
+				if (shader_desc.entry_point == nullptr)
+					return;
+
+				std::wstring &entry_point_wide = general_imports[group_index];
+				utf8::unchecked::utf8to16(shader_desc.entry_point, shader_desc.entry_point + std::strlen(shader_desc.entry_point), std::back_inserter(entry_point_wide));
+
+				D3D12_EXPORT_DESC &export_desc = general_export_descs[group_index];
+				export_desc.Name = group_exports[group_index].c_str();
+				export_desc.ExportToRename = entry_point_wide.c_str();
+				export_desc.Flags = D3D12_EXPORT_FLAG_NONE;
+
+				// Add the library a second time with only the renamed export (the same function may be exported multiple times under different names)
+				D3D12_DXIL_LIBRARY_DESC &library_desc = library_descs[deduplicated_shader_bytecode.size() + group_index];
+				library_desc.DXILLibrary.pShaderBytecode = shader_desc.code;
+				library_desc.DXILLibrary.BytecodeLength = shader_desc.code_size;
+				library_desc.NumExports = 1;
+				library_desc.pExports = &export_desc;
+
+				internal_subobjects.push_back({ D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &library_desc });
+			};
+
 			i = 0;
 			for (const api::shader_group &group : shader_groups)
 			{
+				group_exports[i] = L"Group" + std::to_wstring(i);
+
 				switch (group.type)
 				{
 				case api::shader_group_type::raygen:
-					if (group.raygen.shader_index != UINT32_MAX && raygen_desc[group.raygen.shader_index].entry_point != nullptr)
-					{
-						const char *entry_point = raygen_desc[group.raygen.shader_index].entry_point;
-						utf8::unchecked::utf8to16(entry_point, entry_point + std::strlen(entry_point), std::back_inserter(group_exports[i]));
-					}
+					if (group.raygen.shader_index != UINT32_MAX)
+						add_general_group(i, raygen_desc[group.raygen.shader_index]);
 					break;
 				case api::shader_group_type::miss:
-					if (group.miss.shader_index != UINT32_MAX && miss_desc[group.miss.shader_index].entry_point != nullptr)
-					{
-						const char *entry_point = miss_desc[group.miss.shader_index].entry_point;
-						utf8::unchecked::utf8to16(entry_point, entry_point + std::strlen(entry_point), std::back_inserter(group_exports[i]));
-					}
+					if (group.miss.shader_index != UINT32_MAX)
+						add_general_group(i, miss_desc[group.miss.shader_index]);
 					break;
 				case api::shader_group_type::callable:
-					if (group.callable.shader_index != UINT32_MAX && callable_desc[group.callable.shader_index].entry_point != nullptr)
-					{
-						const char *entry_point = callable_desc[group.callable.shader_index].entry_point;
-						utf8::unchecked::utf8to16(entry_point, entry_point + std::strlen(entry_point), std::back_inserter(group_exports[i]));
-					}
+					if (group.callable.shader_index != UINT32_MAX)
+						add_general_group(i, callable_desc[group.callable.shader_index]);
 					break;
 				case api::shader_group_type::hit_group_triangles:
 				case api::shader_group_type::hit_group_aabbs:
@@ -1104,7 +1121,6 @@ bool reshade::d3d12::device_impl::create_pipeline(api::pipeline_layout layout, u
 						D3D12_HIT_GROUP_DESC &desc = hit_group_descs[i];
 						desc.Type = group.type == api::shader_group_type::hit_group_triangles ? D3D12_HIT_GROUP_TYPE_TRIANGLES : D3D12_HIT_GROUP_TYPE_PROCEDURAL_PRIMITIVE;
 
-						group_exports[i] = L"HitGroup" + std::to_wstring(i);
 						desc.HitGroupExport = group_exports[i].c_str();
 
 						if (group.hit_group.any_hit_shader_index != UINT32_MAX && any_hit_desc[group.hit_group.any_hit_shader_index].entry_point != nullptr)
@@ -1159,16 +1175,6 @@ bool reshade::d3d12::device_impl::create_pipeline(api::pipeline_layout layout, u
 			if (com_ptr<ID3D12StateObject> pipeline;
 				SUCCEEDED(device5->CreateStateObject(&internal_desc, IID_PPV_ARGS(&pipeline))))
 			{
-				// Add shader group exports as private data
-				std::vector<WCHAR> extra_data;
-				for (size_t k = 0; k < group_exports.size(); ++k)
-				{
-					extra_data.insert(extra_data.end(), group_exports[k].begin(), group_exports[k].end());
-					extra_data.push_back(L'\0');
-				}
-
-				pipeline->SetPrivateData(extra_data_guid, static_cast<UINT>(extra_data.size() * sizeof(WCHAR)), extra_data.data());
-
 				*out_pipeline = to_handle(pipeline.release());
 				return true;
 			}
@@ -1205,6 +1211,7 @@ bool reshade::d3d12::device_impl::create_pipeline(api::pipeline_layout layout, u
 				D3D12_PIPELINE_STATE_STREAM_RENDER_TARGET_FORMATS render_target_formats;
 				D3D12_PIPELINE_STATE_STREAM_DEPTH_STENCIL_FORMAT depth_stencil_format;
 				D3D12_PIPELINE_STATE_STREAM_SAMPLE_DESC sample_desc;
+				D3D12_PIPELINE_STATE_STREAM_FLAGS flags;
 			} stream_data = {};
 
 			stream_data.root_signature.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE;
@@ -1231,6 +1238,8 @@ bool reshade::d3d12::device_impl::create_pipeline(api::pipeline_layout layout, u
 			stream_data.depth_stencil_format.data = reshade::d3d12::convert_format(depth_stencil_format);
 			stream_data.sample_desc.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC;
 			stream_data.sample_desc.data.Count = sample_count;
+			stream_data.flags.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS;
+			stream_data.flags.data = dynamic_depth_bias ? D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS : D3D12_PIPELINE_STATE_FLAG_NONE;
 
 			D3D12_PIPELINE_STATE_STREAM_DESC stream_desc;
 			stream_desc.pPipelineStateSubobjectStream = &stream_data;
@@ -1239,14 +1248,11 @@ bool reshade::d3d12::device_impl::create_pipeline(api::pipeline_layout layout, u
 			if (com_ptr<ID3D12PipelineState> pipeline;
 				SUCCEEDED(device2->CreatePipelineState(&stream_desc, IID_PPV_ARGS(&pipeline))))
 			{
-				if (topology != api::primitive_topology::undefined)
-				{
-					pipeline_extra_data extra_data;
-					extra_data.topology = convert_primitive_topology(topology);
-					std::copy_n(blend_desc.blend_constant, 4, extra_data.blend_constant);
+				pipeline_extra_data extra_data;
+				extra_data.topology = convert_primitive_topology(topology);
+				std::copy_n(blend_desc.blend_constant, 4, extra_data.blend_constant);
 
-					pipeline->SetPrivateData(extra_data_guid, sizeof(extra_data), &extra_data);
-				}
+				pipeline->SetPrivateData(extra_data_guid, sizeof(extra_data), &extra_data);
 
 				*out_pipeline = to_handle(pipeline.release());
 				return true;
@@ -1282,6 +1288,8 @@ bool reshade::d3d12::device_impl::create_pipeline(api::pipeline_layout layout, u
 		internal_desc.DSVFormat = reshade::d3d12::convert_format(depth_stencil_format);
 
 		internal_desc.SampleDesc.Count = sample_count;
+
+		internal_desc.Flags = dynamic_depth_bias ? D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS : D3D12_PIPELINE_STATE_FLAG_NONE;
 
 		if (com_ptr<ID3D12PipelineState> pipeline;
 			SUCCEEDED(_orig->CreateGraphicsPipelineState(&internal_desc, IID_PPV_ARGS(&pipeline))))
@@ -1408,6 +1416,8 @@ bool reshade::d3d12::device_impl::create_pipeline_layout(uint32_t param_count, c
 						internal_static_sampler.RegisterSpace = range->dx_register_space;
 						internal_static_sampler.ShaderVisibility = convert_shader_visibility(range->visibility);
 					}
+
+					global_visibility_mask |= range->visibility;
 					continue;
 				}
 
@@ -1594,7 +1604,7 @@ bool reshade::d3d12::device_impl::allocate_descriptor_tables(uint32_t count, api
 					!_gpu_view_heap.allocate_static(total_count, base_handle, base_handle_gpu) :
 					!_gpu_sampler_heap.allocate_static(total_count, base_handle, base_handle_gpu))
 			{
-				free_descriptor_tables(count - i - 1, out_tables);
+				free_descriptor_tables(i, out_tables);
 				goto exit_failure;
 			}
 
@@ -1632,13 +1642,13 @@ void reshade::d3d12::device_impl::get_descriptor_heap_offset(api::descriptor_tab
 		const size_t heap_index = (table.handle >> heap_index_start) & 0xFFFFFFF;
 		assert(heap_index < _descriptor_heaps.size() && _descriptor_heaps[heap_index] != nullptr);
 
-		*heap = to_handle(_descriptor_heaps[heap_index]->_orig);
+		*heap = to_handle(_descriptor_heaps[heap_index]);
 
 		if (offset != nullptr)
 		{
 			const D3D12_DESCRIPTOR_HEAP_TYPE type = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(table.handle & 0x3);
 			*offset = ((table.handle & (((1ull << heap_index_start) - 1) ^ 0x7)) / _descriptor_handle_size[type]) + binding;
-			assert(*offset < _descriptor_heaps[heap_index]->_orig->GetDesc().NumDescriptors);
+			assert(*offset < _descriptor_heaps[heap_index]->GetDesc().NumDescriptors);
 		}
 		return;
 	}
@@ -1659,19 +1669,21 @@ void reshade::d3d12::device_impl::get_descriptor_heap_offset(api::descriptor_tab
 
 		if (handle_gpu.ptr >= beg_gpu_handle && handle_gpu.ptr < end_gpu_handle)
 		{
-			D3D12DescriptorHeap *const heap_impl = it->second.second;
+			ID3D12DescriptorHeap *const heap_object = it->second.second;
 
-			*heap = to_handle(heap_impl->_orig);
+			*heap = to_handle(heap_object);
 
 			if (offset != nullptr)
 			{
-				const D3D12_DESCRIPTOR_HEAP_TYPE type = heap_impl->_orig->GetDesc().Type;
-				*offset = static_cast<uint32_t>((handle_gpu.ptr - heap_impl->_orig_base_gpu_handle.ptr) / _descriptor_handle_size[type]) + binding;
+				const D3D12_DESCRIPTOR_HEAP_TYPE type = heap_object->GetDesc().Type;
+				*offset = static_cast<uint32_t>((handle_gpu.ptr - heap_object->GetGPUDescriptorHandleForHeapStart().ptr) / _descriptor_handle_size[type]) + binding;
 			}
 			return;
 		}
 	}
-#else
+#endif
+
+	// The descriptor heaps used for internal descriptor tables are not registered, so check those separately
 	if (_gpu_view_heap.contains(handle_gpu))
 	{
 		*heap = to_handle(_gpu_view_heap.get());
@@ -1694,7 +1706,6 @@ void reshade::d3d12::device_impl::get_descriptor_heap_offset(api::descriptor_tab
 		}
 		return;
 	}
-#endif
 
 	assert(false);
 
@@ -1742,9 +1753,12 @@ void reshade::d3d12::device_impl::update_descriptor_tables(uint32_t count, const
 			{
 				const auto &view_range = static_cast<const api::buffer_range *>(update.descriptors)[k];
 
-				D3D12_CONSTANT_BUFFER_VIEW_DESC view_desc;
-				view_desc.BufferLocation = get_resource_gpu_address(view_range.buffer) + view_range.offset;
-				view_desc.SizeInBytes = static_cast<UINT>(view_range.size == UINT64_MAX ? reinterpret_cast<ID3D12Resource *>(view_range.buffer.handle)->GetDesc().Width - view_range.offset : view_range.size);
+				D3D12_CONSTANT_BUFFER_VIEW_DESC view_desc = {}; // Zero-initialized description creates a null descriptor
+				if (view_range.buffer != 0)
+				{
+					view_desc.BufferLocation = get_resource_gpu_address(view_range.buffer) + view_range.offset;
+					view_desc.SizeInBytes = static_cast<UINT>(view_range.size == UINT64_MAX ? reinterpret_cast<ID3D12Resource *>(view_range.buffer.handle)->GetDesc().Width - view_range.offset : view_range.size);
+				}
 
 				_orig->CreateConstantBufferView(&view_desc, dst_range_start);
 			}
@@ -1757,12 +1771,12 @@ void reshade::d3d12::device_impl::update_descriptor_tables(uint32_t count, const
 			update.type == api::descriptor_type::texture_unordered_access_view)
 		{
 #ifndef _WIN64
-			const UINT src_range_size = 1;
+			std::vector<UINT> src_range_sizes(update.count, 1);
 			std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> src_handles(update.count);
 			for (UINT k = 0; k < update.count; ++k)
 				src_handles[k] = { static_cast<SIZE_T>(static_cast<const uint64_t *>(update.descriptors)[k]) };
 
-			_orig->CopyDescriptors(1, &dst_range_start, &update.count, update.count, src_handles.data(), &src_range_size, heap_type);
+			_orig->CopyDescriptors(1, &dst_range_start, &update.count, update.count, src_handles.data(), src_range_sizes.data(), heap_type);
 #else
 			static_assert(
 				sizeof(D3D12_CPU_DESCRIPTOR_HANDLE) == sizeof(api::sampler) &&
@@ -1839,13 +1853,26 @@ bool reshade::d3d12::device_impl::create_query_heap(api::query_type type, uint32
 			*out_heap = { reinterpret_cast<uintptr_t>(object.release()) };
 			return true;
 		}
+
+		return false;
+	}
+
+	D3D12_QUERY_HEAP_DESC internal_desc = {};
+	internal_desc.Type = convert_query_type_to_heap_type(type);
+	internal_desc.Count = count;
+
+	com_ptr<ID3D12Device15> device15;
+	if (SUCCEEDED(_orig->QueryInterface(&device15)))
+	{
+		if (com_ptr<ID3D12QueryHeap> object;
+			SUCCEEDED(device15->CreateQueryHeap1(&internal_desc, D3D12_QUERY_HEAP_FLAG_CPU_RESOLVE, IID_PPV_ARGS(&object))))
+		{
+			*out_heap = { reinterpret_cast<uintptr_t>(object.release()) };
+			return true;
+		}
 	}
 	else
 	{
-		D3D12_QUERY_HEAP_DESC internal_desc = {};
-		internal_desc.Type = convert_query_type_to_heap_type(type);
-		internal_desc.Count = count;
-
 		if (com_ptr<ID3D12QueryHeap> object;
 			SUCCEEDED(_orig->CreateQueryHeap(&internal_desc, IID_PPV_ARGS(&object))))
 		{
@@ -1893,7 +1920,10 @@ bool reshade::d3d12::device_impl::get_query_heap_results(api::query_heap heap, a
 	const auto heap_object = reinterpret_cast<ID3D12QueryHeap *>(heap.handle);
 
 	com_ptr<ID3D12Device15> device15;
-	if (SUCCEEDED(_orig->QueryInterface(&device15)))
+	com_ptr<ID3D12QueryHeap> query_heap;
+	if (SUCCEEDED(_orig->QueryInterface(&device15)) &&
+		// Acceleration structure query heaps are buffer resources rather than query heaps
+		SUCCEEDED(heap_object->QueryInterface(&query_heap)))
 	{
 		if (stride != get_query_size(type).first)
 			return false;
@@ -2019,42 +2049,7 @@ bool reshade::d3d12::device_impl::signal(api::fence fence, uint64_t value)
 void reshade::d3d12::device_impl::get_acceleration_structure_size(api::acceleration_structure_type type, api::acceleration_structure_build_flags flags, uint32_t input_count, const api::acceleration_structure_build_input *inputs, uint64_t *out_size, uint64_t *out_build_scratch_size, uint64_t *out_update_scratch_size) const
 {
 	com_ptr<ID3D12Device5> device5;
-	if (SUCCEEDED(_orig->QueryInterface(&device5)))
-	{
-		D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS desc;
-		desc.Type = convert_acceleration_structure_type(type);
-		desc.Flags = convert_acceleration_structure_build_flags(flags, api::acceleration_structure_build_mode::build);
-		desc.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
-
-		std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> geometries(input_count);
-		if (type == api::acceleration_structure_type::top_level)
-		{
-			assert(input_count == 1 && inputs->type == api::acceleration_structure_build_input_type::instances);
-
-			desc.NumDescs = inputs->instances.count;
-			desc.DescsLayout = inputs->instances.array_of_pointers ? D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS : D3D12_ELEMENTS_LAYOUT_ARRAY;
-			desc.InstanceDescs = get_resource_gpu_address(inputs->instances.buffer) + inputs->instances.offset;
-		}
-		else
-		{
-			for (uint32_t i = 0; i < input_count; ++i)
-				convert_acceleration_structure_build_input(inputs[i], geometries[i]);
-
-			desc.NumDescs = static_cast<UINT>(geometries.size());
-			desc.pGeometryDescs = geometries.data();
-		}
-
-		D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info = {};
-		device5->GetRaytracingAccelerationStructurePrebuildInfo(&desc, &info);
-
-		if (out_size != nullptr)
-			*out_size = info.ResultDataMaxSizeInBytes;
-		if (out_build_scratch_size != nullptr)
-			*out_build_scratch_size = info.ScratchDataSizeInBytes;
-		if (out_update_scratch_size != nullptr)
-			*out_update_scratch_size = info.UpdateScratchDataSizeInBytes;
-	}
-	else
+	if (FAILED(_orig->QueryInterface(&device5)))
 	{
 		if (out_size != nullptr)
 			*out_size = 0;
@@ -2062,7 +2057,41 @@ void reshade::d3d12::device_impl::get_acceleration_structure_size(api::accelerat
 			*out_build_scratch_size = 0;
 		if (out_update_scratch_size != nullptr)
 			*out_update_scratch_size = 0;
+		return;
 	}
+
+	D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS desc = {};
+	desc.Type = convert_acceleration_structure_type(type);
+	desc.Flags = convert_acceleration_structure_build_flags(flags, api::acceleration_structure_build_mode::build);
+	desc.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+
+	std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> geometries(input_count);
+	if (type == api::acceleration_structure_type::top_level)
+	{
+		assert(input_count == 1 && inputs->type == api::acceleration_structure_build_input_type::instances);
+
+		desc.NumDescs = inputs->instances.count;
+		desc.DescsLayout = inputs->instances.array_of_pointers ? D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS : D3D12_ELEMENTS_LAYOUT_ARRAY;
+		desc.InstanceDescs = inputs->instances.gpu_address;
+	}
+	else
+	{
+		for (uint32_t i = 0; i < input_count; ++i)
+			convert_acceleration_structure_build_input(inputs[i], geometries[i]);
+
+		desc.NumDescs = static_cast<UINT>(geometries.size());
+		desc.pGeometryDescs = geometries.data();
+	}
+
+	D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info = {};
+	device5->GetRaytracingAccelerationStructurePrebuildInfo(&desc, &info);
+
+	if (out_size != nullptr)
+		*out_size = info.ResultDataMaxSizeInBytes;
+	if (out_build_scratch_size != nullptr)
+		*out_build_scratch_size = info.ScratchDataSizeInBytes;
+	if (out_update_scratch_size != nullptr)
+		*out_update_scratch_size = info.UpdateScratchDataSizeInBytes;
 }
 
 bool reshade::d3d12::device_impl::get_pipeline_shader_group_handles(api::pipeline pipeline, uint32_t first, uint32_t count, void *out_handles)
@@ -2072,21 +2101,12 @@ bool reshade::d3d12::device_impl::get_pipeline_shader_group_handles(api::pipelin
 		FAILED(reinterpret_cast<IUnknown *>(pipeline.handle)->QueryInterface(&props)))
 		return false;
 
-	UINT extra_data_size = 0;
-	reinterpret_cast<ID3D12StateObject *>(pipeline.handle)->GetPrivateData(extra_data_guid, &extra_data_size, nullptr);
-	std::vector<WCHAR> extra_data(extra_data_size / sizeof(WCHAR));
-	reinterpret_cast<ID3D12StateObject *>(pipeline.handle)->GetPrivateData(extra_data_guid, &extra_data_size, extra_data.data());
-
-	WCHAR *group_exports = extra_data.data();
-	for (uint32_t i = 0; i < first && group_exports < (extra_data.data() + extra_data_size / sizeof(WCHAR)); ++i)
-		group_exports += std::wcslen(group_exports) + 1;
-
-	for (uint32_t i = 0; i < count; ++i, group_exports += std::wcslen(group_exports) + 1)
+	for (uint32_t i = 0; i < count; ++i)
 	{
-		if (group_exports >= (extra_data.data() + extra_data_size / sizeof(WCHAR)))
-			return false;
+		// Shader groups are exported under a name derived from their index (see 'create_pipeline')
+		const std::wstring group_export = L"Group" + std::to_wstring(first + i);
 
-		void *const identifier = props->GetShaderIdentifier(group_exports);
+		void *const identifier = props->GetShaderIdentifier(group_export.c_str());
 		if (identifier == nullptr)
 			return false;
 
@@ -2108,7 +2128,7 @@ void reshade::d3d12::device_impl::register_resource(ID3D12Resource *resource, [[
 		if (start_address == 0)
 			return;
 
-		const std::unique_lock<std::shared_mutex> lock(_resource_mutex);
+		const std::unique_lock<std::shared_mutex> lock(_buffer_gpu_addresses_mutex);
 
 		// Placed resources may overwrite old resources
 		_buffer_gpu_addresses.insert_or_assign(
@@ -2127,7 +2147,7 @@ void reshade::d3d12::device_impl::unregister_resource(ID3D12Resource *resource)
 	{
 		const D3D12_GPU_VIRTUAL_ADDRESS start_address = resource->GetGPUVirtualAddress();
 
-		const std::unique_lock<std::shared_mutex> lock(_resource_mutex);
+		const std::unique_lock<std::shared_mutex> lock(_buffer_gpu_addresses_mutex);
 
 		if (const auto it = _buffer_gpu_addresses.find(start_address);
 			it != _buffer_gpu_addresses.end() && std::get<ID3D12Resource *>(it->second) == resource)
@@ -2136,7 +2156,7 @@ void reshade::d3d12::device_impl::unregister_resource(ID3D12Resource *resource)
 #endif
 
 #if 0
-	const std::unique_lock<std::shared_mutex> lock(_resource_mutex);
+	const std::unique_lock<std::shared_mutex> lock(_resource_view_mutex);
 
 	// Remove all views that referenced this resource
 	for (auto it = _views.begin(); it != _views.end();)
@@ -2155,12 +2175,13 @@ void reshade::d3d12::device_impl::register_resource_view(D3D12_CPU_DESCRIPTOR_HA
 	if (resource != nullptr && desc.type == api::resource_view_type::unknown)
 		desc = convert_resource_view_desc(resource->GetDesc());
 
-	const std::unique_lock<std::shared_mutex> lock(_resource_mutex);
+	const std::unique_lock<std::shared_mutex> lock(_resource_view_mutex);
+
 	_views.insert_or_assign(handle.ptr, std::make_pair(resource, std::move(desc)));
 }
 void reshade::d3d12::device_impl::register_resource_view(D3D12_CPU_DESCRIPTOR_HANDLE handle, D3D12_CPU_DESCRIPTOR_HANDLE source_handle)
 {
-	const std::unique_lock<std::shared_mutex> lock(_resource_mutex);
+	const std::unique_lock<std::shared_mutex> lock(_resource_view_mutex);
 
 	if (const auto it = _views.find(source_handle.ptr); it != _views.end())
 		_views.insert_or_assign(handle.ptr, it->second);
@@ -2185,67 +2206,81 @@ reshade::d3d12::command_list_immediate_impl *reshade::d3d12::device_impl::get_im
 }
 
 #if RESHADE_ADDON >= 2
-bool reshade::d3d12::device_impl::resolve_gpu_address(D3D12_GPU_VIRTUAL_ADDRESS address, api::resource *out_resource, uint64_t *out_offset, bool *out_acceleration_structure) const
+bool reshade::d3d12::device_impl::resolve_gpu_addresses(UINT count, const D3D12_GPU_VIRTUAL_ADDRESS *addresses, size_t address_stride, api::resource *out_resources, uint64_t *out_offsets, bool *out_acceleration_structures) const
 {
-	assert(out_offset != nullptr && out_resource != nullptr);
+	assert(out_offsets != nullptr && out_resources != nullptr);
 
-	*out_offset = 0;
-	*out_resource = { 0 };
-	if (out_acceleration_structure != nullptr)
-		*out_acceleration_structure = false;
+	const std::shared_lock<std::shared_mutex> lock(_buffer_gpu_addresses_mutex);
 
-	if (!address)
-		return true;
+	for (UINT i = 0; i < count; ++i)
+	{
+		const D3D12_GPU_VIRTUAL_ADDRESS address = *reinterpret_cast<const D3D12_GPU_VIRTUAL_ADDRESS *>(reinterpret_cast<const uint8_t *>(addresses) + i * address_stride);
 
-	const std::shared_lock<std::shared_mutex> lock(_resource_mutex);
+		if (!address)
+		{
+			out_offsets[i] = 0;
+			out_resources[i] = { 0 };
+			continue;
+		}
 
-	// Find next resource placed above this address
-	auto it = _buffer_gpu_addresses.upper_bound(address);
-	if (_buffer_gpu_addresses.empty() || it == _buffer_gpu_addresses.begin()) // There is no entry, or all entries are greater than the address
-		return false;
+		// Find next resource placed above this address
+		auto it = _buffer_gpu_addresses.upper_bound(address);
+		if (_buffer_gpu_addresses.empty() || it == _buffer_gpu_addresses.begin()) // There is no entry, or all entries are greater than the address
+			return false;
 
-	// Go down to the resource before, which would be the one containing the address
-	--it;
+		// Go down to the resource before, which would be the one containing the address
+		--it;
 
-	const D3D12_GPU_VIRTUAL_ADDRESS start_address = it->first;
-	const std::tuple<UINT64, ID3D12Resource *, bool> &buffer_info = it->second;
+		const D3D12_GPU_VIRTUAL_ADDRESS start_address = it->first;
+		const std::tuple<UINT64, ID3D12Resource *, bool> &buffer_info = it->second;
 
-	// Verify that the address is actually within the address range of that resource
-	const UINT64 address_offset = address - start_address;
-	if (address_offset >= std::get<UINT64>(buffer_info))
-		return false;
+		// Verify that the address is actually within the address range of that resource
+		const UINT64 address_offset = address - start_address;
+		if (address_offset >= std::get<UINT64>(buffer_info))
+			return false;
 
-	*out_offset = address_offset;
-	*out_resource = to_handle(std::get<ID3D12Resource *>(buffer_info));
-	if (out_acceleration_structure != nullptr)
-		*out_acceleration_structure = std::get<bool>(buffer_info);
+		out_offsets[i] = address_offset;
+		out_resources[i] = to_handle(std::get<ID3D12Resource *>(buffer_info));
+		if (out_acceleration_structures != nullptr)
+			out_acceleration_structures[i] = std::get<bool>(buffer_info);
+	}
 
 	return true;
 }
+bool reshade::d3d12::device_impl::is_acceleration_structure_gpu_address(D3D12_GPU_VIRTUAL_ADDRESS address) const
+{
+	// Avoid any lookup when the address does not have the alignment required for acceleration structures
+	if ((address % D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT) != 0)
+		return false;
 
-void reshade::d3d12::device_impl::register_descriptor_heap(D3D12DescriptorHeap *heap)
+	api::resource resource;
+	uint64_t offset;
+	bool acceleration_structure = false;
+	return resolve_gpu_addresses(1, &address, 0, &resource, &offset, &acceleration_structure) && acceleration_structure;
+}
+
+void reshade::d3d12::device_impl::register_descriptor_heap(ID3D12DescriptorHeap *heap, D3D12_CPU_DESCRIPTOR_HANDLE *out_base_cpu_handle)
 {
 	const auto it = _descriptor_heaps.push_back(heap);
 
 	// Generate a descriptor handle of the following format:
-	//   Bit  0 -  2: Heap type
-	//   Bit  3 -  3: Heap flags
-	//   Bit  4 - 27: Descriptor index
+	//   Bit  0 -  1: Heap type
+	//   Bit  2 -  2: Heap flags
+	//   Bit  3 - 27: Descriptor index
 	//   Bit 28 - 55: Heap index
-	//   Bit 56 - 64: Extra data
+	//   Bit 56 - 63: Extra data
 
-	heap->_orig_base_cpu_handle = heap->_orig->GetCPUDescriptorHandleForHeapStart();
-	heap->_internal_base_cpu_handle = { 0 };
+	out_base_cpu_handle->ptr = 0;
 
 	const size_t heap_index = std::distance(_descriptor_heaps.begin(), it);
 	assert(heap_index < (1ull << std::min(sizeof(SIZE_T) * 8 - heap_index_start, heap_index_start)));
-	heap->_internal_base_cpu_handle.ptr |= static_cast<SIZE_T>(heap_index) << heap_index_start;
+	out_base_cpu_handle->ptr |= static_cast<SIZE_T>(heap_index) << heap_index_start;
 
-	const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = heap->_orig->GetDesc();
+	const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = heap->GetDesc();
 	assert(heap_desc.Type <= 0x3);
-	heap->_internal_base_cpu_handle.ptr |= heap_desc.Type;
+	out_base_cpu_handle->ptr |= heap_desc.Type;
 	assert(heap_desc.Flags <= 0x1);
-	heap->_internal_base_cpu_handle.ptr |= static_cast<SIZE_T>(heap_desc.Flags) << 2;
+	out_base_cpu_handle->ptr |= static_cast<SIZE_T>(heap_desc.Flags) << 2;
 
 #ifndef _WIN64
 	if (heap_index >= (1ull << std::min(sizeof(SIZE_T) * 8 - heap_index_start, heap_index_start)))
@@ -2266,19 +2301,17 @@ void reshade::d3d12::device_impl::register_descriptor_heap(D3D12DescriptorHeap *
 		reshade::log::message(reshade::log::level::error, "Descriptor heap contains too many descriptors to fit into handle!");
 	}
 
-	if (heap_desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
-	{
-		heap->_orig_base_gpu_handle = heap->_orig->GetGPUDescriptorHandleForHeapStart();
-	}
+	if ((heap_desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) == 0)
+		return;
 
-	const UINT64 beg_gpu_handle = heap->_orig_base_gpu_handle.ptr;
+	const UINT64 beg_gpu_handle = heap->GetGPUDescriptorHandleForHeapStart().ptr;
 	const UINT64 end_gpu_handle = beg_gpu_handle + static_cast<UINT64>(heap_desc.NumDescriptors) * _descriptor_handle_size[heap_desc.Type];
 
 	const std::unique_lock<std::shared_mutex> lock(_heap_gpu_ranges_mutex);
 
 	_heap_gpu_ranges[beg_gpu_handle] = { end_gpu_handle, heap };
 }
-void reshade::d3d12::device_impl::unregister_descriptor_heap(D3D12DescriptorHeap *heap)
+void reshade::d3d12::device_impl::unregister_descriptor_heap(ID3D12DescriptorHeap *heap)
 {
 	size_t num_heaps = _descriptor_heaps.size();
 
@@ -2301,9 +2334,15 @@ void reshade::d3d12::device_impl::unregister_descriptor_heap(D3D12DescriptorHeap
 
 	_descriptor_heaps.resize(num_heaps);
 
+	const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = heap->GetDesc();
+	if ((heap_desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) == 0)
+		return;
+
+	const UINT64 beg_gpu_handle = heap->GetGPUDescriptorHandleForHeapStart().ptr;
+
 	const std::unique_lock<std::shared_mutex> lock(_heap_gpu_ranges_mutex);
 
-	_heap_gpu_ranges.erase(heap->_orig_base_gpu_handle.ptr);
+	_heap_gpu_ranges.erase(beg_gpu_handle);
 }
 #endif
 
@@ -2313,7 +2352,7 @@ D3D12_CPU_DESCRIPTOR_HANDLE reshade::d3d12::device_impl::convert_to_original_cpu
 	const size_t heap_index = (handle.ptr >> heap_index_start) & 0xFFFFFFF;
 	assert(heap_index < _descriptor_heaps.size() && _descriptor_heaps[heap_index] != nullptr);
 
-	return { _descriptor_heaps[heap_index]->_orig_base_cpu_handle.ptr + (handle.ptr & (((1ull << heap_index_start) - 1) ^ 0x7)) };
+	return { _descriptor_heaps[heap_index]->GetCPUDescriptorHandleForHeapStart().ptr + (handle.ptr & (((1ull << heap_index_start) - 1) ^ 0x7))};
 }
 #endif
 
@@ -2346,15 +2385,18 @@ D3D12_CPU_DESCRIPTOR_HANDLE reshade::d3d12::device_impl::convert_to_original_cpu
 
 		if (handle_gpu.ptr >= beg_gpu_handle && handle_gpu.ptr < end_gpu_handle)
 		{
-			D3D12DescriptorHeap *const heap_impl = it->second.second;
+			ID3D12DescriptorHeap *const heap_object = it->second.second;
 
 			if (type != nullptr)
-				*type = heap_impl->_orig->GetDesc().Type;
+				*type = heap_object->GetDesc().Type;
 
-			handle.ptr = heap_impl->_orig_base_cpu_handle.ptr + static_cast<SIZE_T>(handle_gpu.ptr - heap_impl->_orig_base_gpu_handle.ptr);
+			handle.ptr = heap_object->GetCPUDescriptorHandleForHeapStart().ptr + static_cast<SIZE_T>(handle_gpu.ptr - heap_object->GetGPUDescriptorHandleForHeapStart().ptr);
+			return handle;
 		}
 	}
-#else
+#endif
+
+	// The descriptor heaps used for internal descriptor tables are not registered, so check those separately
 	if (_gpu_view_heap.contains(handle_gpu))
 	{
 		if (type != nullptr)
@@ -2367,7 +2409,6 @@ D3D12_CPU_DESCRIPTOR_HANDLE reshade::d3d12::device_impl::convert_to_original_cpu
 			*type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
 		_gpu_sampler_heap.convert_handle(handle_gpu, handle);
 	}
-#endif
 
 	assert(handle.ptr != 0);
 	return handle;
@@ -2381,8 +2422,9 @@ D3D12_GPU_DESCRIPTOR_HANDLE reshade::d3d12::device_impl::convert_to_original_gpu
 	{
 		const size_t heap_index = (table.handle >> heap_index_start) & 0xFFFFFFF;
 		assert(heap_index < _descriptor_heaps.size() && _descriptor_heaps[heap_index] != nullptr);
+		assert(((table.handle >> 2) & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0);
 
-		return { _descriptor_heaps[heap_index]->_orig_base_gpu_handle.ptr + (table.handle & (((1ull << heap_index_start) - 1) ^ 0x7)) };
+		return { _descriptor_heaps[heap_index]->GetGPUDescriptorHandleForHeapStart().ptr + (table.handle & (((1ull << heap_index_start) - 1) ^ 0x7))};
 	}
 #endif
 

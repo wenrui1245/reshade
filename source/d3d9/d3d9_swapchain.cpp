@@ -8,7 +8,9 @@
 #include "d3d9_impl_type_convert.hpp"
 #include "dll_log.hpp" // Include late to get 'hr_to_string' helper function
 #include "com_utils.hpp"
+#if RESHADE_ADDON
 #include "addon_manager.hpp"
+#endif
 #include "runtime_manager.hpp"
 #include <algorithm> // std::find
 
@@ -142,7 +144,7 @@ HRESULT STDMETHODCALLTYPE Direct3DSwapChain9::Present(const RECT *pSourceRect, c
 
 	const HRESULT hr = _orig->Present(pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion, dwFlags);
 
-	on_finish_present(hr);
+	on_finish_present(hr, dwFlags);
 
 	return hr;
 }
@@ -225,6 +227,8 @@ void Direct3DSwapChain9::on_init(bool resize)
 }
 void Direct3DSwapChain9::on_reset(bool resize)
 {
+	_was_still_drawing_last_frame = false;
+
 	// May be called without a previous call to 'on_init' if a device reset had failed
 	if (_is_initialized)
 	{
@@ -252,9 +256,8 @@ void Direct3DSwapChain9::on_present(const RECT *source_rect, [[maybe_unused]] co
 		return;
 
 	// Also skip when the same frame is presented multiple times
-	if ((flags & D3DPRESENT_DONOTWAIT) != 0 && _was_still_drawing_last_frame)
+	if (_was_still_drawing_last_frame)
 		return;
-	assert(!_was_still_drawing_last_frame);
 
 	assert(_is_initialized);
 
@@ -282,8 +285,11 @@ void Direct3DSwapChain9::on_present(const RECT *source_rect, [[maybe_unused]] co
 	}
 }
 
-void Direct3DSwapChain9::on_finish_present(HRESULT hr)
+void Direct3DSwapChain9::on_finish_present(HRESULT hr, DWORD flags)
 {
+	if ((flags & D3DPRESENT_DONOTFLIP) != 0)
+		return;
+
 	_was_still_drawing_last_frame = (hr == D3DERR_WASSTILLDRAWING);
 
 	// Ignore D3DERR_DEVICELOST, since it can frequently occur when minimizing out of exclusive fullscreen

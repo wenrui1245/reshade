@@ -10,12 +10,14 @@
 #include <charconv>
 
 // Current version of the ReShade API
-#define RESHADE_API_VERSION 20
+#define RESHADE_API_VERSION 21
 
 // Optionally import ReShade API functions when 'RESHADE_API_LIBRARY' is defined instead of using header-only mode
 #if defined(RESHADE_API_LIBRARY) || defined(RESHADE_API_LIBRARY_EXPORT)
 
-#if defined(RESHADE_API_LIBRARY_EXPORT)
+#ifndef _MSC_VER
+	#define RESHADE_API_LIBRARY_DECL extern "C"
+#elif defined(RESHADE_API_LIBRARY_EXPORT)
 	#define RESHADE_API_LIBRARY 1
 	#define RESHADE_API_LIBRARY_DECL extern "C" __declspec(dllexport)
 #else

@@ -1223,12 +1223,12 @@ namespace reshade::api
 	{
 		/// <summary>
 		/// Number of samples that passed the depth and stencil tests between beginning and end of the query.
-		/// Data is a 64-bit unsigned integer value.
+		/// Data is a 32-bit (D3D9) or 64-bit unsigned integer value.
 		/// </summary>
 		occlusion = 0,
 		/// <summary>
 		/// Zero if no samples passed, one if at least one sample passed the depth and stencil tests between beginning and end of the query.
-		/// Data is a 64-bit unsigned integer value.
+		/// Data is a 32-bit (D3D10/D3D11) or 64-bit unsigned integer value.
 		/// </summary>
 		binary_occlusion = 1,
 		/// <summary>
